@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 from tempfile import mkdtemp
 from uuid import uuid4
 
@@ -16,14 +17,18 @@ from . import activate_benchmark
 activate_benchmark()
 
 from src.interface import ContinualLearningSystem, Response, observation_marks_instance_complete
-from src.systems.utils.structured_output import extract_json, schema_to_prompt_instruction, validate_with_coercion
+from src.systems.utils.structured_output import schema_to_prompt_instruction
 from src.usage import UsageEvent
 
 from ..skill_rsi_bridge import framework_identity
 from ..contracts import digest
 
 
-def _copy_tree(source, target):
+class ActionDecodeError(ValueError):
+    """A completed provider response did not encode an executable public action."""
+
+
+def _copy_tree(source, target, *, runtime_sockets=None):
     """Copy local state without following links or exporting authentication."""
     target.mkdir(parents=True, exist_ok=True)
     refs = {}
@@ -35,6 +40,11 @@ def _copy_tree(source, target):
             continue
         if path.is_symlink():
             raise ValueError("Codex state snapshot contains a symbolic link")
+        if runtime_sockets is not None and stat.S_ISSOCK(path.lstat().st_mode):
+            # CLI IPC endpoints are process resources, not persistent history.
+            # Only the CODEX_HOME snapshot opts in; workspace special files fail.
+            runtime_sockets.append(str(relative))
+            continue
         destination = target / relative
         if path.is_dir():
             destination.mkdir(exist_ok=True)
@@ -50,7 +60,7 @@ def _copy_tree(source, target):
 class CodexSystem(ContinualLearningSystem):
     def __init__(self, model, *, skill_rsi_root=None, source_id=None, runtime_root=None,
                  command="codex", timeout=300, single_conversation=True,
-                 upstream=None, credential_env=None, reasoning_effort="high"):
+                 upstream=None, credential_env=None, reasoning_effort="high", output_schema=True):
         _, identity = framework_identity(skill_rsi_root)
         if source_id is not None and identity != source_id:
             raise ValueError("Skill_RSI implementation changed since the experiment was pinned")
@@ -58,6 +68,8 @@ class CodexSystem(ContinualLearningSystem):
             raise ValueError("upstream and credential_env must be supplied together")
         if type(single_conversation) is not bool:
             raise ValueError("single_conversation must be boolean")
+        if type(output_schema) is not bool:
+            raise ValueError("output_schema must be boolean")
         from skill_rsi.adapters.codex import Adapter
 
         class IsolatedAdapter(Adapter):
@@ -74,6 +86,7 @@ class CodexSystem(ContinualLearningSystem):
         self.model, self.command, self.timeout = model, command, timeout
         self.upstream, self.credential_env = upstream, credential_env
         self.single_conversation, self.reasoning_effort = single_conversation, reasoning_effort
+        self.output_schema = output_schema
         self.temporary = None
         self.captures = []
         self.reset()
@@ -100,16 +113,37 @@ class CodexSystem(ContinualLearningSystem):
         self._usage_events = []
 
     def respond(self, query):
+        from dataclasses import replace
+
+        for attempt in range(3):
+            try:
+                return self._respond_once(query)
+            except ActionDecodeError as exc:
+                if attempt == 2:
+                    raise
+                query = replace(query, prompt=query.prompt + '\n\nYour previous output could not be decoded. '
+                    'Return ONLY the JSON object matching the requested response schema. '
+                    'Do not emit DSML or native tool markup. Do not omit required fields. '
+                    'The previous action was rejected before execution. Error: ' + str(exc)[:600])
+
+    def _respond_once(self, query):
         feedback, self.pending_feedback = self.pending_feedback, []
         if query.feedback and query.feedback.content not in feedback:
             feedback.append(query.feedback.content)
-        prompt = "\n\n".join([*("PUBLIC FEEDBACK: " + text for text in feedback), query.prompt,
+        prompt = "\n\n".join(['You are controlling an external benchmark through JSON actions. '
+                                  'All task tools execute externally after your final JSON is validated. '
+                                  'Return one complete JSON action; do not call native host tools or emit tool markup.',
+                                  *("PUBLIC FEEDBACK: " + text for text in feedback), query.prompt,
                                   schema_to_prompt_instruction(query.response_schema)])
         options = {"output": self.root / f"capture-{uuid4().hex}", "command": self.command,
                    "model": self.model, "timeout": self.timeout, "trace": True,
                    "native_plugin": False, "baseline_tools": False, "public_actions": True,
                    "args": ["-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"',
                             "-c", 'model_reasoning_effort=' + json.dumps(self.reasoning_effort)]}
+        if self.output_schema:
+            schema_path = self.temporary / 'response-schema.json'
+            schema_path.write_text(json.dumps(query.response_schema.model_json_schema()))
+            options['args'] += ['--output-schema', str(schema_path)]
         if self.upstream:
             options["api"] = {"upstream": self.upstream, "credential_env": self.credential_env,
                               "timeout": self.timeout}
@@ -132,11 +166,6 @@ class CodexSystem(ContinualLearningSystem):
             raise ValueError("Codex resumed a different conversation")
         if not session:
             raise ValueError("Codex supplied no persistent thread identity")
-        from .action_output import explicit_past_action
-        fields = getattr(query.response_schema, 'model_fields', {})
-        explicit = explicit_past_action(result['final_response']) if set(fields) == {'tool_calls', 'final_output'} else None
-        action = validate_with_coercion(explicit if explicit is not None else extract_json(result["final_response"]),
-                                        query.response_schema)
         raw = result.get("usage")
         usage = None
         if isinstance(raw, dict) and all(type(raw.get(k)) is int and raw[k] >= 0
@@ -159,6 +188,14 @@ class CodexSystem(ContinualLearningSystem):
                                           raw_usage=raw, pricing_error="configured gateway pricing unknown",
                                           metadata={"scope": "thread_cumulative_delta" if usage is not None else "unknown",
                                                     "capture": result["path"], "session_id": session}))
+        from .action_output import decode_action
+        try:
+            action = decode_action(result['final_response'], query.response_schema)
+        except (ValueError, TypeError) as exc:
+            self.captures[-1]['action_status'] = 'rejected_before_execution'
+            self.captures[-1]['decode_error'] = str(exc)
+            raise ActionDecodeError('provider response violates the public action schema: ' + str(exc)) from exc
+        self.captures[-1]['action_status'] = 'validated'
         return Response(action=action, metadata={"capture_path": result["path"], "thread_id": session,
                          "resumed": before is not None, "skill_rsi_source_id": self.source_id,
                          "extensions": [], "plugins": [], "token_usage": usage,
@@ -178,10 +215,11 @@ class CodexSystem(ContinualLearningSystem):
     def snapshot(self, destination):
         destination = Path(destination)
         destination.mkdir(parents=True, exist_ok=False)
-        refs = {"home": _copy_tree(self.home, destination / "home"),
+        sockets = []
+        refs = {"home": _copy_tree(self.home, destination / "home", runtime_sockets=sockets),
                 "workspace": _copy_tree(self.workspace, destination / "workspace")}
         metadata = dict(source_id=self.source_id, files=refs, session=self.session,
-                        previous_usage=self.previous_usage)
+                        previous_usage=self.previous_usage, excluded_runtime_sockets=sockets)
         (destination / "snapshot.json").write_text(json.dumps(metadata))
         return digest(metadata)
 

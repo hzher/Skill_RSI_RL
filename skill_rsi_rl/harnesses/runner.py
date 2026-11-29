@@ -104,6 +104,23 @@ def _outcomes(result, expected):
     return rows
 
 
+def _validate_selection(outcomes, indices, interactions):
+    """Preserve the original task's local/canonical numbering and audit its IDs."""
+    observed = [row['instance_index'] for row in outcomes]
+    if observed not in (indices, list(range(len(indices)))):
+        raise ValueError('official outcomes differ from the selected canonical instance order')
+    queried = []
+    for interaction in interactions:
+        query = interaction['query']
+        item = (query['instance_index'], query['instance_id'])
+        if not queried or item != queried[-1]:
+            queried.append(item)
+    if queried != [(row['instance_index'], row['instance_id']) for row in outcomes]:
+        raise ValueError('official outcomes differ from the executed selected instance identities')
+    return [dict(canonical_index=canonical, native_index=row['instance_index'], instance_id=row['instance_id'])
+            for canonical, row in zip(indices, outcomes, strict=True)]
+
+
 def _check_decisions(interactions, decisions, sample):
     if len(interactions) != len(decisions):
         raise ValueError("Every official Query must have exactly one policy receipt")
@@ -209,9 +226,8 @@ def run_rollout(config: dict, *, environment_seed: int, sampling_seed: int, poli
             trace = recorder.finalize(result)
             _atomic_write_json(trace_path, trace)
         outcomes = _outcomes(result, getattr(task, "num_instances", None))
-        if indices is not None and [o["instance_index"] for o in outcomes] != indices:
-            raise ValueError("official outcomes differ from the selected canonical instance order")
         interactions = trace["interactions"]
+        selection = _validate_selection(outcomes, indices, interactions) if indices is not None else None
         if any(step["response"]["metadata"].get("llm_error") for step in interactions):
             raise ValueError("Native executor failed during the official sequence")
         decisions = policy.decisions if policy else []
@@ -224,6 +240,7 @@ def run_rollout(config: dict, *, environment_seed: int, sampling_seed: int, poli
             "environment_seed": environment_seed, "sampling_seed": sampling_seed, "policy_id": policy_id,
             "sample": sample, "run_index": run_index, "decisions": decisions, "outcomes": outcomes,
             "split": config.get("split"), "expected_instances": task.num_instances,
+            "instance_selection": selection,
             "benchmark_identity": digest({k: v for k, v in config.items() if k != "endpoint"}),
             "run_mode": mode.value, "usage": trace["execution"]["usage"]["interaction"], "trace_path": trace_path.name,
         }

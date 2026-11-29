@@ -78,7 +78,7 @@ class MemoryPolicy:
             connection.request(method, path, body=body, headers=headers)
             with connection.getresponse() as response:
                 if response.status != 200:
-                    raise ValueError("policy_http_status")
+                    raise ValueError(f"policy_http_status_{response.status}")
                 payload = response.read(_RESPONSE_BYTES + 1)
             if len(payload) > _RESPONSE_BYTES:
                 raise ValueError("policy_response_too_large")

@@ -20,7 +20,10 @@ def main():
             if kind(benchmark) == "past-bench":
                 from .pastbench_worker import Session
             elif kind(benchmark) == "workbuddy":
-                from .workbuddy_worker import Session
+                if benchmark['native'].get('workbuddy_runner') == 'trial_v1':
+                    from .workbuddy_trial import Session
+                else:
+                    from .workbuddy_worker import Session
             else:
                 raise ValueError(f"expected native benchmark in {KINDS}")
             session = Session(benchmark, config["episode"], Path(config["output"]))

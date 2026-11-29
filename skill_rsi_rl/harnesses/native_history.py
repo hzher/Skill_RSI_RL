@@ -29,6 +29,8 @@ class History:
 def validate_history(row):
     """Return expected memory before each decision; reject fabricated resets/anchors."""
     validate_instances(row)
+    from .public_home import validate_receipts
+    validate_receipts(row)
     config = row["benchmark_config"]
     history = History(config.get("initial_memory", {}))
     interactions = row["native_interactions"]

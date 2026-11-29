@@ -12,8 +12,9 @@ from .native_session import NativeSession
 from .native_spec import kind, prepare
 
 
-def action_schema(benchmark_kind):
-    from pydantic import BaseModel, ConfigDict
+def action_schema(benchmark_kind, public_home=False):
+    from pydantic import BaseModel, ConfigDict, Field, model_validator
+    from typing import Literal
 
     class ToolCall(BaseModel):
         model_config = ConfigDict(extra="forbid")
@@ -30,7 +31,26 @@ def action_schema(benchmark_kind):
         command: str | None
         final_output: str | None
 
-    return PastAction if benchmark_kind == "past-bench" else TerminalAction
+    class HomeAction(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        op: Literal['list', 'read', 'write']
+        path: str
+        text: str | None = None
+
+    class PastHomeAction(PastAction):
+        home_actions: list[HomeAction] = Field(default_factory=list)
+
+        @model_validator(mode='after')
+        def separate_operations(self):
+            if self.home_actions:
+                if len(self.home_actions) != 1 or self.tool_calls or self.final_output is not None:
+                    raise ValueError('perform one public home operation OR a benchmark action per response')
+                value = self.home_actions[0]
+                if (value.op == 'write') != (value.text is not None):
+                    raise ValueError('text is required only for a public home write')
+            return self
+
+    return (PastHomeAction if public_home else PastAction) if benchmark_kind == 'past-bench' else TerminalAction
 
 
 def run_rollout(config, *, environment_seed, sampling_seed, policy_id, output, sample):
@@ -65,9 +85,10 @@ def run_rollout(config, *, environment_seed, sampling_seed, policy_id, output, s
         native = CodexSystem(**params, runtime_root=str(output / "executor"))
         initial_executor = output / "initial-executor"
         native.snapshot(initial_executor)
-        schema = action_schema(kind(config))
+        home_enabled = kind(config) == 'past-bench' and config['native'].get('public_home') == 'scoped_text_v1'
+        schema = action_schema(kind(config), public_home=home_enabled)
         for episode in config["native"]["plan"]:
-            if episode["preseed_artifacts_dir"] or episode["initial_home_fixture_dir"]:
+            if (episode["preseed_artifacts_dir"] or episode["initial_home_fixture_dir"]) and not home_enabled:
                 raise ValueError("Hermes home fixtures need an explicit Codex mapping before this episode can run")
             if episode["history_mode"] == "from_anchor" and episode["persistence_allowed"]:
                 restored = native.restore(anchors[episode["history_load_anchor"]],
@@ -82,12 +103,25 @@ def run_rollout(config, *, environment_seed, sampling_seed, policy_id, output, s
             if policy:
                 policy.memory, policy.feedback_history = deepcopy(history.memory), list(history.feedback)
             boundary = dict(episode=episode, student_before=before, executor_restore_sha256=restored)
+            home_root = native.workspace / 'benchmark-home' if home_enabled else None
+            if home_root:
+                from .public_home import materialize, inventory, apply as home_apply
+                boundary['public_fixture_sources'] = materialize(Path(config['native']['repository']), episode, home_root)
+                boundary['public_home_before'] = inventory(home_root)
+            home_feedback = None
             with NativeSession(config, episode, output / f"episode-{episode['instance_index']:04d}") as session:
                 state = session.request("reset")
                 for _ in range(limit):
                     if state["done"]:
                         break
-                    public = state["current"]
+                    public = deepcopy(state["current"])
+                    if home_root:
+                        public['public_home'] = dict(scope='original public prior-session text artifacts',
+                            files=sorted(inventory(home_root)),
+                            instructions='Use home_actions for one list/read/write operation with a relative path; '
+                                         'use original tool_calls/final_output for task actions. No other filesystem is accessible.')
+                        if home_feedback is not None:
+                            public['tool_results'] = home_feedback
                     query_id = uuid4().hex
                     prompt = public_prompt(public)
                     memo, receipt = "", None
@@ -107,7 +141,19 @@ def run_rollout(config, *, environment_seed, sampling_seed, policy_id, output, s
                     interactions.append(dict(query_id=query_id, instance_id=episode["label"],
                         instance_index=episode["instance_index"], public=public, public_sha256=digest(public),
                         receipt=receipt, action=action, response_metadata=response.metadata))
-                    state = session.request("step", action=action)
+                    home_actions = action.pop('home_actions', [])
+                    if home_actions:
+                        try:
+                            result = home_apply(home_root, home_actions[0])
+                        except (OSError, ValueError, UnicodeError) as exc:
+                            result = dict(status='error', op=home_actions[0]['op'], path=home_actions[0]['path'],
+                                          error_type=type(exc).__name__, message=str(exc))
+                        interactions[-1]['home_actions'] = home_actions
+                        interactions[-1]['public_home_receipt'] = result
+                        home_feedback = [dict(name='public_home', result=result)]
+                    else:
+                        home_feedback = None
+                        state = session.request("step", action=action)
                 if not state["done"]:
                     raise RuntimeError("native task exceeded its executor step budget")
                 result = session.request("score")
@@ -118,6 +164,8 @@ def run_rollout(config, *, environment_seed, sampling_seed, policy_id, output, s
             if policy:
                 history.memory, history.feedback = dict(policy.memory), list(policy.feedback_history)
             boundary["student_after"] = dict(memory=deepcopy(history.memory), feedback=list(history.feedback))
+            if home_root:
+                boundary['public_home_after'] = inventory(home_root)
             history.end(episode)
             if episode["history_save_anchor"]:
                 path = output / "anchors" / f"episode-{episode['instance_index']:04d}"

@@ -52,7 +52,10 @@ class NativeSession:
         if self.process.stdin and not self.process.stdin.closed:
             self.process.stdin.close()
         try:
-            self.process.wait(timeout=10)
+            # WorkBuddy's graceful close permits 90 seconds for Compose teardown.
+            # Killing the worker after 10 seconds leaves stopped containers and
+            # their networks behind, eventually exhausting Docker's address pool.
+            self.process.wait(timeout=105)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(self.process.pid, signal.SIGTERM)
@@ -64,6 +67,9 @@ class NativeSession:
                 pass
         self.reader.join(timeout=2)
         self.process.stdout.close()
+        if self.process.returncode:
+            raise RuntimeError(f'native worker cleanup failed ({self.process.returncode}); '
+                               f'see {self.output / "worker.stderr"}')
 
     def __enter__(self):
         return self

@@ -109,7 +109,14 @@ def train(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, default=Path(MODEL_PATH))
-    parser.add_argument("--replay", type=Path, required=True)
+    data = parser.add_mutually_exclusive_group(required=True)
+    data.add_argument("--replay", type=Path, help="fixed-score student replay")
+    data.add_argument("--native-run", type=Path, help="sealed online DPO run; reuse real student comparisons without resampling")
+    parser.add_argument("--native-round", type=int, default=1)
+    parser.add_argument('--preference-rule', choices=['replica_pairwise', 'mean_return'], default='replica_pairwise')
+    parser.add_argument('--min-action-samples', type=int, default=1)
+    parser.add_argument('--behavior-adapter', type=Path, help='recorded behavior weights for a warm-start native round')
+    parser.add_argument('--optimizer-checkpoint', type=Path, help='continue Adam with its matching --init-adapter')
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--init-adapter", type=Path)
     parser.add_argument("--device", default="auto")
@@ -120,7 +127,16 @@ def main():
     parser.add_argument("--min-reward-gap", type=float, default=0.0)
     parser.add_argument("--max-prompt-tokens", type=int, default=4096)
     parser.add_argument("--seed", type=int, default=17)
-    train(parser.parse_args())
+    args = parser.parse_args()
+    if args.native_run is not None:
+        from .native_offline import train as train_native
+        train_native(args)
+        return
+    if args.preference_rule != 'replica_pairwise' or args.min_action_samples != 1:
+        parser.error('preference rule and minimum action samples apply to --native-run only')
+    if args.behavior_adapter is not None or args.optimizer_checkpoint is not None:
+        parser.error('behavior/optimizer checkpoint handoff currently applies to --native-run only')
+    train(args)
 
 
 if __name__ == "__main__":

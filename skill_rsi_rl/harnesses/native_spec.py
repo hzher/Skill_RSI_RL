@@ -87,9 +87,14 @@ def _workbuddy_plan(root, settings):
     import tomllib
 
     config = tomllib.loads((task / "task.toml").read_text())
-    if config.get("steps"):
+    if config.get("steps") and settings.get('workbuddy_runner') != 'trial_v1':
         raise ValueError("multi-step WorkBuddy tasks require the original Harbor multi-step runner")
-    if not (task / "instruction.md").is_file() or not (task / "environment").is_dir():
+    if (any(config.get(phase, {}).get('network_mode') is not None for phase in ('agent', 'verifier'))
+            and settings.get('workbuddy_runner') != 'trial_v1'):
+        raise ValueError('WorkBuddy phase network policies require the original Harbor Trial runner')
+    instructions = ([task / 'steps' / step['name'] / 'instruction.md' for step in config['steps']]
+                    if config.get('steps') else [task / 'instruction.md'])
+    if not all(path.is_file() for path in instructions) or not (task / "environment").is_dir():
         raise ValueError("WorkBuddy requires an original task environment and instruction")
     if config.get("environment", {}).get("mcp_servers"):
         raise ValueError("this WorkBuddy recipe requires native tools without extra MCP packages")
@@ -110,12 +115,25 @@ def prepare(benchmark, split=None):
         raise ValueError("native datasets require the recorded Skill_RSI Codex backend")
     settings = result["native"]
     allowed = {"repository", "source_manifest", "revision", "python", "manifest", "episode_limit", "task_dir",
-               "split_manifest", "split_manifest_sha256", "source_id", "plan", "lineage_id", "judge", "rpc_timeout", "max_steps"}
+               "split_manifest", "split_manifest_sha256", "source_id", "plan", "lineage_id", "judge", "rpc_timeout", "max_steps", "public_home", "workbuddy_runner", "environment_patch"}
     if set(settings) - allowed:
         raise ValueError(f"unknown native settings: {sorted(set(settings) - allowed)}")
+    if settings.get('workbuddy_runner') not in (None, 'trial_v1'):
+        raise ValueError('unsupported WorkBuddy runner')
+    if settings.get('workbuddy_runner') and kind(result) != 'workbuddy':
+        raise ValueError('WorkBuddy runner belongs to WorkBuddy tasks only')
+    if settings.get('environment_patch') is not None:
+        if (settings['environment_patch'] != 'web_libatomic_v1' or kind(result) != 'workbuddy'
+                or settings.get('workbuddy_runner') != 'trial_v1'):
+            raise ValueError('environment repair requires an explicit supported WorkBuddy Trial mapping')
+    if settings.get('public_home') and kind(result) != 'past-bench':
+        raise ValueError('public home mapping belongs to PAST tasks only')
     root, source = verify_source(settings["repository"], settings["source_manifest"], settings["revision"])
     plan, lineage = (_past_plan if kind(result) == "past-bench" else _workbuddy_plan)(root, settings)
-    if any(x["preseed_artifacts_dir"] or x["initial_home_fixture_dir"] for x in plan):
+    if settings.get('public_home') not in (None, 'scoped_text_v1'):
+        raise ValueError('unsupported public home mapping')
+    if (any(x["preseed_artifacts_dir"] or x["initial_home_fixture_dir"] for x in plan)
+            and settings.get('public_home') != 'scoped_text_v1'):
         raise ValueError("Hermes home fixtures need an explicit Codex mapping before collection")
     source_id = "sha256:" + digest(source)
     if settings.get("source_id", source_id) != source_id or settings.get("plan", plan) != plan:

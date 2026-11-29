@@ -68,28 +68,34 @@ class Session:
             task = TaskDefinition.from_yaml(task_dir / "task.yaml")
             lock_root = Path("/tmp/skill-rsi-native-service-locks")
             lock_root.mkdir(mode=0o700, exist_ok=True)
-            lock = None
-            for offset in random.SystemRandom().sample(range(11000, 45000), 512):
-                if any(s.port + offset > 65535 for s in task.services):
+            locks = None
+            # Avoid the host ephemeral TCP range and lock each actual port;
+            # distinct offsets can otherwise overlap across service layouts.
+            for offset in random.SystemRandom().sample(range(2000, 16000), 512):
+                if any(not 1024 <= s.port + offset < 32768 for s in task.services):
                     continue
-                handle = (lock_root / str(offset)).open("a")
+                handles = []
                 try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    for port in sorted({s.port + offset for s in task.services}):
+                        handle = (lock_root / ('port-' + str(port))).open('a')
+                        handles.append(handle)
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     probes = []
                     try:
                         for service in task.services:
                             probe = socket.socket()
                             probes.append(probe)
-                            probe.bind(("127.0.0.1", service.port + offset))
+                            probe.bind(("0.0.0.0", service.port + offset))
                     finally:
                         for probe in probes:
                             probe.close()
                 except (OSError, BlockingIOError):
-                    handle.close()
+                    for handle in handles:
+                        handle.close()
                     continue
-                lock = handle
+                locks = handles
                 break
-            if lock is None:
+            if locks is None:
                 raise RuntimeError("no independent native service port set available")
 
             class OwnedServices(services.ServiceManager):
@@ -163,7 +169,8 @@ class Session:
                     no_judge=False, judge_model=judge["model"], trials=1, sandbox=False,
                     agent="skill-rsi-rl", runtime="local", registry=str(registry))
             finally:
-                lock.close()
+                for handle in locks:
+                    handle.close()
             (self.output / "native-result.json").write_text(json.dumps(result, ensure_ascii=False))
             if result.get("error") or len(result.get("trials", [])) != 1 or result["trials"][0].get("error"):
                 raise RuntimeError("original PAST runtime or grader failed")
