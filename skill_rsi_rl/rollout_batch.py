@@ -7,13 +7,15 @@ from statistics import fmean
 from types import SimpleNamespace
 
 from .contracts import apply_action, build_messages, digest, option_token_ids, propose_options, render_prompt
+from .collection_status import NoPreferenceSignal
 
 
-def check_group(rollouts, policy_id, expected_size, *, expected=None, sampling_seeds=None):
+def check_group(rollouts, policy_id, expected_size, *, expected=None, sampling_seeds=None, require_signal=True):
     """Return sequence rewards; reject an entire group if one member is incomplete."""
     if len(rollouts) != expected_size or expected_size < 2:
         raise ValueError("incomplete rollout group")
     sequence = first_state = None
+    forced_only = False
     rewards = []
     queries = set()
     seeds = [row["sampling_seed"] for row in rollouts]
@@ -28,6 +30,10 @@ def check_group(rollouts, policy_id, expected_size, *, expected=None, sampling_s
         if row["sample"] is not True or any(row[k] != v for k, v in header.items()):
             raise ValueError("rollout does not match the frozen training group")
         decisions, outcomes = row["decisions"], row["outcomes"]
+        native_memory = None
+        if row.get("benchmark_kind") in {"past-bench", "workbuddy"}:
+            from .harnesses.native_history import validate_history
+            native_memory = validate_history(row)
         ids = [(o["instance_index"], o["instance_id"]) for o in outcomes]
         if (not ids or len(ids) != row["expected_instances"] or len(ids) != len(set(i for _, i in ids))
                 or len(ids) != len(set(n for n, _ in ids))
@@ -59,7 +65,9 @@ def check_group(rollouts, policy_id, expected_size, *, expected=None, sampling_s
             if step["policy_id"] != policy_id or step["applied"] is not True:
                 raise ValueError("stale policy or unapplied decision")
             state, options = step["state"], step["options"]
-            if previous_memory is not None and state["memory"] != previous_memory:
+            if native_memory is not None and state["memory"] != native_memory[query_id]:
+                raise ValueError("student memory differs from the native episode boundary")
+            if native_memory is None and previous_memory is not None and state["memory"] != previous_memory:
                 raise ValueError("student memory does not continue the preceding decision")
             if options != propose_options(**state) or step["messages"] != build_messages(**state, options=options):
                 raise ValueError("recorded student input differs from the pre-action state")
@@ -81,10 +89,12 @@ def check_group(rollouts, policy_id, expected_size, *, expected=None, sampling_s
                             memo_sha256=hashlib.sha256(memo.encode()).hexdigest() if memo else None)
             if any(receipt.get(k) != v for k, v in evidence.items()):
                 raise ValueError("application receipt differs from the sampled state or action")
-        if not any(len(d["options"]) > 1 for d in decisions):
-            raise ValueError("rollout contains only forced actions")
-    if max(rewards) == min(rewards):
-        raise ValueError("all rollout rewards in group are equal")
+        forced_only |= not any(len(d["options"]) > 1 for d in decisions)
+    # Complete validation precedes a no-signal verdict, including later replicas.
+    if require_signal and forced_only:
+        raise NoPreferenceSignal("rollout contains only forced actions", code="forced_actions", scores=rewards)
+    if require_signal and max(rewards) == min(rewards):
+        raise NoPreferenceSignal("all rollout rewards in group are equal", code="equal_rewards", scores=rewards)
     return rewards
 
 

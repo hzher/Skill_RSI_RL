@@ -104,6 +104,23 @@ def _outcomes(result, expected):
     return rows
 
 
+def _validate_selection(outcomes, indices, interactions):
+    """Preserve the original task's local/canonical numbering and audit its IDs."""
+    observed = [row['instance_index'] for row in outcomes]
+    if observed not in (indices, list(range(len(indices)))):
+        raise ValueError('official outcomes differ from the selected canonical instance order')
+    queried = []
+    for interaction in interactions:
+        query = interaction['query']
+        item = (query['instance_index'], query['instance_id'])
+        if not queried or item != queried[-1]:
+            queried.append(item)
+    if queried != [(row['instance_index'], row['instance_id']) for row in outcomes]:
+        raise ValueError('official outcomes differ from the executed selected instance identities')
+    return [dict(canonical_index=canonical, native_index=row['instance_index'], instance_id=row['instance_id'])
+            for canonical, row in zip(indices, outcomes, strict=True)]
+
+
 def _check_decisions(interactions, decisions, sample):
     if len(interactions) != len(decisions):
         raise ValueError("Every official Query must have exactly one policy receipt")
@@ -122,6 +139,11 @@ def _check_decisions(interactions, decisions, sample):
 def run_rollout(config: dict, *, environment_seed: int, sampling_seed: int, policy_id: str | None,
                 output: Path, sample: bool) -> dict:
     """Use a separate process per replica. The native task owns process RNG and working directory."""
+    from .native_spec import KINDS, kind
+    if kind(config) in KINDS:
+        from .native_runner import run_rollout as native_rollout
+        return native_rollout(config, environment_seed=environment_seed, sampling_seed=sampling_seed,
+                              policy_id=policy_id, output=output, sample=sample)
     root, bench_commit = activate_benchmark()
     from src.interface import run_task
     from src.registry import get_system_class, get_task_class
@@ -175,18 +197,37 @@ def run_rollout(config: dict, *, environment_seed: int, sampling_seed: int, poli
                 native._memory_policy = policy
                 system = native
             else:
-                native = get_system_class(harness)(**system_params)
+                if harness == "codex" and system_params.get("backend") == "skill_rsi":
+                    from .codex_system import CodexSystem
+
+                    parameters = {k: v for k, v in system_params.items() if k != "backend"}
+                    native = CodexSystem(**parameters, runtime_root=str(output / "native"))
+                else:
+                    native = get_system_class(harness)(**system_params)
                 close_native = native._stop_container
                 system = PolicySystem(native, policy) if policy is not None else native
                 system.reset()
             recorder = TraceRecorder(harness, task_name, system_params, task_params, trace_path=trace_path,
                                      run_group_id=output.name, run_index=run_index,
                                      task_brief=task.get_agent_brief(), phase="run")
-            result = run_task(task, system, show_progress=False, trace_recorder=recorder, reset_system=False)
+            indices = config.get("instance_indices")
+            initial_query = None
+            if indices is not None:
+                if (not isinstance(indices, list) or not indices
+                        or any(type(i) is not int or i < 0 for i in indices) or len(set(indices)) != len(indices)):
+                    raise ValueError("instance_indices must contain distinct nonnegative canonical indices")
+                task.build_canonical_run_state()
+                if any(i >= len(task.instances) for i in indices):
+                    raise ValueError("instance_indices exceed the official canonical schedule")
+                task.select_run_instances(indices)
+                initial_query = task.build_current_query()
+            result = run_task(task, system, show_progress=False, trace_recorder=recorder, reset_system=False,
+                              initial_query=initial_query)
             trace = recorder.finalize(result)
             _atomic_write_json(trace_path, trace)
         outcomes = _outcomes(result, getattr(task, "num_instances", None))
         interactions = trace["interactions"]
+        selection = _validate_selection(outcomes, indices, interactions) if indices is not None else None
         if any(step["response"]["metadata"].get("llm_error") for step in interactions):
             raise ValueError("Native executor failed during the official sequence")
         decisions = policy.decisions if policy else []
@@ -199,6 +240,7 @@ def run_rollout(config: dict, *, environment_seed: int, sampling_seed: int, poli
             "environment_seed": environment_seed, "sampling_seed": sampling_seed, "policy_id": policy_id,
             "sample": sample, "run_index": run_index, "decisions": decisions, "outcomes": outcomes,
             "split": config.get("split"), "expected_instances": task.num_instances,
+            "instance_selection": selection,
             "benchmark_identity": digest({k: v for k, v in config.items() if k != "endpoint"}),
             "run_mode": mode.value, "usage": trace["execution"]["usage"]["interaction"], "trace_path": trace_path.name,
         }

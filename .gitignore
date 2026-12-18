@@ -8,3 +8,20 @@ __pycache__/
 .DS_Store
 /runs/
 /models/
+
+# Local documentation, test fixtures and experiment outputs
+/doc/
+/docs/
+/tests/
+/skill_rsi_rl/**/*.md
+/skill_rsi_rl/**/test_*.py
+/skill_rsi_rl/**/smoke.py
+.pytest_cache/
+/artifacts/
+/checkpoints/
+/logs/
+/outputs/
+/results/
+/trajectories/
+/synthetic_skills/
+/wandb/
