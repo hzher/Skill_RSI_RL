@@ -9,6 +9,7 @@ import json
 import math
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
@@ -38,8 +39,21 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+def _storage_guard(path):
+    """Reject direct writes to shared training storage on this cluster."""
+    destination = path.resolve()
+    for root in (Path("/mount-data"), Path("/mnt/data")):
+        if destination.is_relative_to(root):
+            raise ValueError("use a node-local training output and archive verified checkpoints")
+    if os.environ.get("STORAGE_JOB"):
+        job = Path(os.environ["STORAGE_JOB"]).resolve()
+        if not destination.is_relative_to(job):
+            raise ValueError("checkpoint is outside the reserved job directory")
+
+
 @contextmanager
 def lock_output(output):
+    _storage_guard(output)
     output.mkdir(parents=True, exist_ok=True)
     path = output / ".train.lock"
     with path.open("a") as handle:
@@ -154,6 +168,7 @@ def _adapter_hashes(path):
 
 
 def save_checkpoint(path, model, optimizer, settings, next_epoch, step, *, loss_ema=None, training_seconds=0.0):
+    _storage_guard(path)
     if os.path.lexists(path):
         raise FileExistsError(f"checkpoint already exists: {path}")
     temporary = Path(tempfile.mkdtemp(prefix=".checkpoint-", dir=path.parent))
@@ -170,5 +185,8 @@ def save_checkpoint(path, model, optimizer, settings, next_epoch, step, *, loss_
         _sync_directory(temporary)
         temporary.rename(path)
         _sync_directory(path.parent)
+        manager = os.environ.get("SKILL_RSI_STORAGE_MANAGER")
+        if manager:
+            subprocess.run([manager, "checkpoint", str(path.resolve()), str(step)], check=True)
     finally:
         shutil.rmtree(temporary, ignore_errors=True)
